@@ -22,6 +22,9 @@
 //! (`POST /mcp`). Allow/deny is decided from the table before any
 //! tool body runs — mutating tools require the operator token,
 //! read-only tools require read access, unknown tools are denied.
+//! The catalog itself (`tools/list`) requires read access under
+//! the same check (Owner ruling, 2026-12-07): an unauthenticated
+//! caller learns no tool names.
 
 use std::sync::Arc;
 
@@ -277,13 +280,25 @@ pub fn handle_jsonrpc(
                 })
             })
         }
-        "tools/list" => Ok(serde_json::json!({
-            "tools": TOOLS.iter().map(|tool| serde_json::json!({
-                "description": tool.description,
-                "inputSchema": {"type": "object"},
-                "name": tool.name,
-            })).collect::<Vec<_>>()
-        })),
+        "tools/list" => {
+            // The catalog is gated on the same read check as a
+            // read-only dispatch (Owner ruling, 2026-12-07): tool
+            // names and descriptions are operator information.
+            if !auth.can_read(presented_token) {
+                Err(McpError {
+                    code: -32001,
+                    message: "tools/list denied: operator authorization required".to_string(),
+                })
+            } else {
+                Ok(serde_json::json!({
+                    "tools": TOOLS.iter().map(|tool| serde_json::json!({
+                        "description": tool.description,
+                        "inputSchema": {"type": "object"},
+                        "name": tool.name,
+                    })).collect::<Vec<_>>()
+                }))
+            }
+        }
         other => Err(McpError {
             code: -32601,
             message: format!("unknown method: {other}"),
@@ -407,6 +422,68 @@ mod tests {
             &serde_json::json!({"id": 2, "jsonrpc": "2.0", "method": "tools/call", "params": {"name": "route_list", "arguments": {}}}),
         );
         assert!(call.get("result").is_some(), "{call}");
+    }
+
+    #[test]
+    fn adversarial_tools_list_without_operator_token_denied() {
+        let state = test_state();
+        let auth = OperatorAuth {
+            bind_is_loopback: false,
+            token: Some("s3cret".to_string()),
+        };
+        for presented in [None, Some("wrong"), Some("Bearer wrong")] {
+            let response = handle_jsonrpc(
+                &state,
+                &auth,
+                presented,
+                &serde_json::json!({"id": 1, "jsonrpc": "2.0", "method": "tools/list"}),
+            );
+            let error = response.get("error").expect("unauthenticated list refused");
+            assert_eq!(error["code"], -32001, "{response}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("operator authorization required"),
+                "{response}"
+            );
+            assert!(response.get("result").is_none(), "{response}");
+        }
+    }
+
+    #[test]
+    fn adversarial_tools_list_no_token_nonloopback_denied() {
+        let state = test_state();
+        let auth = OperatorAuth {
+            bind_is_loopback: false,
+            token: None,
+        };
+        let response = handle_jsonrpc(
+            &state,
+            &auth,
+            None,
+            &serde_json::json!({"id": 1, "jsonrpc": "2.0", "method": "tools/list"}),
+        );
+        assert_eq!(response["error"]["code"], -32001, "{response}");
+    }
+
+    #[test]
+    fn validation_tools_list_with_operator_token_returns_catalog() {
+        let state = test_state();
+        let auth = OperatorAuth {
+            bind_is_loopback: false,
+            token: Some("s3cret".to_string()),
+        };
+        for presented in [Some("s3cret"), Some("Bearer s3cret")] {
+            let response = handle_jsonrpc(
+                &state,
+                &auth,
+                presented,
+                &serde_json::json!({"id": 1, "jsonrpc": "2.0", "method": "tools/list"}),
+            );
+            let tools = response["result"]["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), TOOLS.len(), "{response}");
+        }
     }
 
     #[test]
