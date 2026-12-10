@@ -37,15 +37,17 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
-    ServerConfig as RmcpServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ExtensionCapabilities,
+    Implementation, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
+    ServerCapabilities, ServerConfig as RmcpServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Map, Value, json};
 
+use crate::app;
 use crate::daemon::{DaemonError, Source};
 use crate::guard;
 use crate::tools;
@@ -63,12 +65,16 @@ pub fn tool_definitions() -> Vec<Value> {
     tools::TOOLS
         .iter()
         .map(|tool| {
-            json!({
+            let mut definition = json!({
                 "annotations": {"idempotentHint": true, "openWorldHint": false, "readOnlyHint": true},
                 "description": tool.description,
                 "inputSchema": {"additionalProperties": false, "properties": {}, "type": "object"},
                 "name": tool.name,
-            })
+            });
+            if tool.name == app::PRIMARY_TOOL {
+                definition["_meta"] = Value::Object(app::tool_ui_meta().0);
+            }
+            definition
         })
         .collect()
 }
@@ -161,12 +167,60 @@ impl<S: Source + Send + Sync + 'static> ServerHandler for VongolaHandler<S> {
     }
 
     fn get_info(&self) -> RmcpServerConfig {
-        RmcpServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(app::UI_EXTENSION_ID.to_string(), app::extension_settings());
+        capabilities.extensions = Some(extensions);
+        RmcpServerConfig::new(capabilities)
             .with_server_info(Implementation::new(
                 "vongola-mcp",
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult {
+            resources: vec![app::dashboard_resource()],
+            ..Default::default()
+        })
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        if request.uri != app::DASHBOARD_URI {
+            return Err(ErrorData::invalid_params(
+                format!("unknown resource: {}", request.uri),
+                None,
+            ));
+        }
+        let source = Arc::clone(&self.source);
+        let outcome = tokio::task::spawn_blocking(move || app::render_dashboard(&*source)).await;
+        match outcome {
+            Ok(html) => Ok(
+                ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                    uri: app::DASHBOARD_URI.to_string(),
+                    mime_type: Some(app::APP_MIME_TYPE.to_string()),
+                    text: html,
+                    meta: Some(app::resource_ui_meta()),
+                }])
+                .into(),
+            ),
+            Err(join) => Err(ErrorData::internal_error(
+                format!("internal_error: render task failed: {join}"),
+                None,
+            )),
+        }
     }
 
     async fn list_tools(

@@ -27,6 +27,7 @@
 
 #![forbid(unsafe_code)]
 
+mod app;
 mod daemon;
 mod guard;
 mod prometheus;

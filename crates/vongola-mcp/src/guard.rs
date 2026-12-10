@@ -68,6 +68,7 @@ pub const MODERN_VERSION: &str = "2026-07-28";
 pub const MAX_LINE_BYTES: usize = 1_048_576;
 
 const INVALID_REQUEST: i32 = -32600;
+const INVALID_PARAMS: i32 = -32602;
 const PARSE_ERROR: i32 = -32700;
 const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 
@@ -184,6 +185,24 @@ fn classify(line: &[u8]) -> Action {
     }
     let id = object.get("id").cloned().unwrap_or(Value::Null);
     let method = object.get("method").and_then(Value::as_str).unwrap_or("");
+    // `resources/read` is shape-validated at the guard, the way
+    // the fleet's guarded servers validate `tools/call`: a
+    // missing or non-string `uri` is refused here with the
+    // baseline `-32602`; a well-shaped read forwards to the SDK
+    // handler, which owns the unknown-URI refusal.
+    if method == "resources/read" {
+        let uri_ok = object
+            .get("params")
+            .and_then(|params| params.get("uri"))
+            .is_some_and(Value::is_string);
+        if !uri_ok {
+            return Action::Respond(error_frame(
+                id,
+                INVALID_PARAMS,
+                "resources/read requires a uri",
+            ));
+        }
+    }
     if method == "initialize" {
         let requested = object
             .get("params")
@@ -423,6 +442,33 @@ mod tests {
                 assert_eq!(f["error"]["data"]["requested"], Value::Null);
             }
             other => panic!("expected respond, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resources_read_shape_is_validated_at_the_guard() {
+        for frame in [
+            "{\"id\":1,\"method\":\"resources/read\",\"params\":{}}",
+            "{\"id\":1,\"method\":\"resources/read\"}",
+            "{\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":7}}",
+        ] {
+            match classify_str(frame) {
+                Action::Respond(f) => {
+                    assert_eq!(f["error"]["code"], INVALID_PARAMS, "{frame}");
+                    assert_eq!(f["error"]["message"], "resources/read requires a uri");
+                }
+                other => panic!("expected guard refusal for {frame}, got {other:?}"),
+            }
+        }
+        // Well-shaped reads (and resources/list) forward untouched.
+        for frame in [
+            "{\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://vongola/edge-status\",\"_meta\":{}}}",
+            "{\"id\":3,\"method\":\"resources/list\",\"params\":{\"_meta\":{}}}",
+        ] {
+            match classify_str(frame) {
+                Action::Forward(bytes) => assert_eq!(bytes, frame.as_bytes()),
+                other => panic!("expected forward for {frame}, got {other:?}"),
+            }
         }
     }
 
