@@ -1,39 +1,44 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "ai.qompass/vongola",
-  "title": "Vongola",
-  "description": "Read-only operator instrumentation for the vongola TLS gateway.",
-  "version": "0.2.0",
-  "websiteUrl": "https://qompass.ai/solutions/vongola/",
-  "repository": {
-    "url": "https://github.com/qompassai/vongola",
-    "source": "github"
-  },
-  "packages": [
-    {
-      "registryType": "cargo",
-      "identifier": "vongola-mcp",
-      "version": "0.2.0",
-      "transport": {
-        "type": "stdio"
-      }
-    }
-  ],
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
       "ai.qompass/identity": {
-        "publisher": "Qompass AI",
         "about": "https://qompass.ai/about",
-        "mcpCatalog": "https://qompass.ai/solutions/mcp-servers/",
         "contact": "mailto:map@qompass.ai",
-        "githubOrganization": "https://github.com/qompassai",
-        "githubMaintainer": "https://github.com/PhaedrusFlow",
-        "gitlabMaintainer": "https://gitlab.com/PhaedrusFlow",
         "cratesIoMaintainer": "https://crates.io/users/PhaedrusFlow",
+        "githubMaintainer": "https://github.com/PhaedrusFlow",
+        "githubOrganization": "https://github.com/qompassai",
+        "gitlabMaintainer": "https://gitlab.com/PhaedrusFlow",
         "huggingFace": "https://huggingface.co/qompass",
+        "mcpCatalog": "https://qompass.ai/solutions/mcp-servers/",
         "orcid": "https://orcid.org/0000-0002-0302-4812",
+        "publisher": "Qompass AI",
         "zenodoCommunity": "https://zenodo.org/communities/qompassai"
+      },
+      "ai.qompass/vongola/generated-from": {
+        "date": "2026-12-10",
+        "generator": "gunsmith 0.4.0",
+        "sourceCommit": "61d2cec"
       }
     }
-  }
+  },
+  "description": "Read-only operator instrumentation for the vongola TLS gateway.",
+  "name": "ai.qompass/vongola",
+  "packages": [
+    {
+      "identifier": "vongola-mcp",
+      "registryType": "cargo",
+      "transport": {
+        "type": "stdio"
+      },
+      "version": "0.2.0"
+    }
+  ],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/qompassai/vongola"
+  },
+  "title": "Vongola",
+  "version": "0.2.0",
+  "websiteUrl": "https://qompass.ai/solutions/vongola/"
 }
