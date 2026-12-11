@@ -7,6 +7,8 @@ date-stamped tag series is retired as historical snapshots).
 
 ## [Unreleased]
 
+- Fleet shape cure (2026-12-11): identity stamps in `server.json` and `.well-known/agent-card.json` refreshed to the current main tip (`5f49f37`). No code or tool-surface change.
+
 ### Changed
 
 - Lineage adoption (2026-11-23): the lineage that has run in
