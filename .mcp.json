@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "vongola": {
+      "command": "/opt/vongola/bin/vongola-mcp",
+      "args": []
+    }
+  }
+}
