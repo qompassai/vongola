@@ -19,3 +19,7 @@ bloch-last.json
 bloch-summary.md
 .ai/memory/bloch-last.json
 .ai/memory/bloch-summary.md
+
+# SCIP index (generated on demand by `just scip`; never committed)
+index.scip
+.scip/
