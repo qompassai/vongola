@@ -176,7 +176,7 @@ impl<S: Source + Send + Sync + 'static> ServerHandler for VongolaHandler<S> {
         capabilities.extensions = Some(extensions);
         RmcpServerConfig::new(capabilities)
             .with_server_info(Implementation::new(
-                "vongola-mcp",
+                "vongola",
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(INSTRUCTIONS)

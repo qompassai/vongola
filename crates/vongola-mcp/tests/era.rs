@@ -139,7 +139,7 @@ fn discover_advertises_only_the_modern_era() {
     );
     assert_eq!(
         result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
-        "vongola-mcp"
+        "vongola"
     );
     assert_eq!(
         result["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
