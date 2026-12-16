@@ -36,10 +36,23 @@ mod tools;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: vongola-mcp [--config PATH]   (default ./vongola.yaml)";
+const USAGE: &str = "usage: vongola-mcp [--config PATH]   (default $XDG_CONFIG_HOME/vongola/vongola.yaml, fallback ./vongola.yaml)";
+
+/// Default config resolution: `$XDG_CONFIG_HOME/vongola/vongola.yaml`
+/// (env-first; `~/.config` fallback) when that file exists, else the
+/// legacy `./vongola.yaml` working-directory path.
+fn default_config_path() -> PathBuf {
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok().filter(|v| !v.is_empty()).map(PathBuf::from)
+        .or_else(|| std::env::var("HOME").ok().filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")));
+    if let Some(base) = xdg {
+        let candidate = base.join("vongola").join("vongola.yaml");
+        if candidate.exists() { return candidate; }
+    }
+    PathBuf::from("./vongola.yaml")
+}
 
 fn main() {
-    let mut config_path = PathBuf::from("./vongola.yaml");
+    let mut config_path = default_config_path();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -68,5 +81,15 @@ fn main() {
     if let Err(e) = server::serve_stdio(source) {
         eprintln!("vongola-mcp: stdio failed: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_path_shape_is_xdg_or_legacy() {
+        let p = default_config_path();
+        assert!(p.ends_with("vongola.yaml"));
     }
 }
