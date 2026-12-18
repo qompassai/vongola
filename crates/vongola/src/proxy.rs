@@ -487,13 +487,29 @@ impl ProxyHttp for VongolaProxy {
 
     async fn upstream_request_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_request: &mut pingora::http::RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         upstream_request.insert_header("X-Request-Id", ctx.request_id.clone())?;
         upstream_request.insert_header("X-Forwarded-Host", ctx.host.clone())?;
         upstream_request.insert_header("X-Forwarded-Proto", "https")?;
+        // This edge is the first hop, so it stamps the true
+        // downstream peer as X-Forwarded-For, replacing any
+        // client-supplied value. Upstreams that log or act on
+        // the client address — the Broadside canary receipts at
+        // the Bunker front among them — must see the real peer,
+        // never the loopback hop. Non-IP peers (unix sockets)
+        // get no header rather than a fabricated one.
+        let client_ip = match session.as_downstream().client_addr() {
+            Some(pingora::protocols::l4::socket::SocketAddr::Inet(addr)) => {
+                Some(addr.ip().to_string())
+            }
+            _ => None,
+        };
+        if let Some(ip) = client_ip {
+            upstream_request.insert_header("X-Forwarded-For", ip)?;
+        }
         Ok(())
     }
 
