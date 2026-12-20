@@ -49,6 +49,10 @@ pub const MAX_BODY_BYTES_DEFAULT: u64 = 10 * 1024 * 1024;
 pub const MAX_ROUTES: usize = 512;
 /// Hard bound on upstreams per route.
 pub const MAX_UPSTREAMS_PER_ROUTE: usize = 64;
+/// Hard bound on a CORS preflight cache lifetime, in seconds
+/// (the Chromium cap; a longer value would be clamped by
+/// browsers anyway, so config refuses it instead).
+pub const MAX_CORS_MAX_AGE_SECS: u64 = 86_400;
 
 /// One structured validation error.
 #[derive(Clone, Debug, Serialize)]
@@ -208,6 +212,35 @@ impl Default for CacheConfig {
     }
 }
 
+/// Per-route CORS policy, consumed only by proxy.rs. There is
+/// deliberately no credentials knob: Access-Control-Allow-
+/// Credentials is never emitted, so `allow_origin: "*"` can
+/// never combine with credentialed reads, and no origin is ever
+/// reflected — the configured value is emitted verbatim.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorsConfig {
+    /// Methods the policy grants. A preflight naming any other
+    /// method is not granted (it falls through to the upstream
+    /// unanswered by the gateway), and Access-Control-Allow-
+    /// Origin rides only on responses to these methods.
+    #[serde(default = "default_cors_allow_methods")]
+    pub allow_methods: Vec<String>,
+    /// The Access-Control-Allow-Origin value, emitted verbatim:
+    /// "*" or one literal origin. Validated by validate_cors.
+    pub allow_origin: String,
+    /// Access-Control-Max-Age for gateway-terminated
+    /// preflights, in seconds; bounded by
+    /// MAX_CORS_MAX_AGE_SECS.
+    #[serde(default = "default_cors_max_age_secs")]
+    pub max_age_secs: u64,
+}
+
+fn default_cors_allow_methods() -> Vec<String> {
+    vec!["GET".to_string(), "HEAD".to_string(), "OPTIONS".to_string()]
+}
+fn default_cors_max_age_secs() -> u64 { MAX_CORS_MAX_AGE_SECS }
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChainHopKind {
@@ -332,6 +365,15 @@ pub struct Route {
     /// emits no CSP header.
     #[serde(default)]
     pub content_security_policy: Option<String>,
+    /// CORS policy for this route (proxy.rs). None — the
+    /// default — emits no CORS headers and lets preflights fall
+    /// through to the upstream. Declaring a policy also scopes
+    /// this route's Cross-Origin-Resource-Policy to
+    /// cross-origin in proxy.rs (the security header set's
+    /// same-origin value would otherwise block the very reads
+    /// the policy grants).
+    #[serde(default)]
+    pub cors: Option<CorsConfig>,
     pub host: String,
     #[serde(default = "default_max_body")]
     pub max_body_bytes: u64,
@@ -777,6 +819,9 @@ impl Config {
                 ));
             }
             validate_chain(route, self, &field, &mut errors);
+            if let Some(cors) = &route.cors {
+                validate_cors(cors, &field, &mut errors);
+            }
             for user in &route.auth.basic_users {
                 if user.password_sha256.len() != 64
                     || !user.password_sha256.chars().all(|c| c.is_ascii_hexdigit())
@@ -880,6 +925,56 @@ fn validate_nat(nat: &NatConfig, field: &str, errors: &mut Vec<ConfigError>) {
             "nat.no_protocols",
             field,
             "enabled NAT needs at least one protocol",
+        ));
+    }
+}
+
+/// CORS policy shape, enforced as structured config errors.
+/// The origin is a single literal value, emitted verbatim and
+/// never reflected from the request: "*" or one origin. A list,
+/// a pattern, or anything with separators would be a reflection
+/// surface in disguise, so it is refused here.
+fn validate_cors(cors: &CorsConfig, field: &str, errors: &mut Vec<ConfigError>) {
+    let origin = cors.allow_origin.as_str();
+    if origin.is_empty()
+        || origin.chars().any(|c| c.is_whitespace() || c == ',')
+        || (origin != "*" && !origin.contains("://"))
+    {
+        errors.push(ConfigError::new(
+            "route.cors_origin_invalid",
+            field,
+            "allow_origin must be \"*\" or one literal origin (scheme://host)",
+        ));
+    }
+    if cors.allow_methods.is_empty() {
+        errors.push(ConfigError::new(
+            "route.cors_methods_empty",
+            field,
+            "allow_methods must name at least one method",
+        ));
+    }
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for method in &cors.allow_methods {
+        if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') {
+            errors.push(ConfigError::new(
+                "route.cors_method_invalid",
+                field,
+                format!("{method} is not an uppercase HTTP method token"),
+            ));
+        }
+        if !seen.insert(method.as_str()) {
+            errors.push(ConfigError::new(
+                "route.cors_method_duplicate",
+                field,
+                format!("{method} appears twice in allow_methods"),
+            ));
+        }
+    }
+    if cors.max_age_secs > MAX_CORS_MAX_AGE_SECS {
+        errors.push(ConfigError::new(
+            "route.cors_max_age_too_large",
+            field,
+            format!("max_age_secs must be at most {MAX_CORS_MAX_AGE_SECS}"),
         ));
     }
 }
@@ -1181,5 +1276,66 @@ routes:
         let b = Config::parse(MINIMAL).unwrap();
         assert_eq!(a.bundle_sha256(), b.bundle_sha256());
         assert_eq!(a.bundle_sha256().len(), 64);
+    }
+
+    #[test]
+    fn validation_cors_route_well_formed() {
+        let text = MINIMAL.replace(
+            "upstreams: [{address: \"127.0.0.1:9000\"}]",
+            "upstreams: [{address: \"127.0.0.1:9000\"}]\n    cors: {allow_origin: \"*\", allow_methods: [\"GET\", \"HEAD\", \"OPTIONS\"], max_age_secs: 86400}",
+        );
+        let config = Config::parse(&text).expect("well-formed CORS route must parse");
+        let cors = config.routes[0].cors.as_ref().expect("cors stanza present");
+        assert_eq!(cors.allow_origin, "*");
+        assert_eq!(cors.allow_methods, ["GET", "HEAD", "OPTIONS"]);
+        assert_eq!(cors.max_age_secs, 86_400);
+    }
+
+    #[test]
+    fn validation_cors_defaults_fill() {
+        let text = MINIMAL.replace(
+            "upstreams: [{address: \"127.0.0.1:9000\"}]",
+            "upstreams: [{address: \"127.0.0.1:9000\"}]\n    cors: {allow_origin: \"https://keys.example.test\"}",
+        );
+        let config = Config::parse(&text).expect("origin-only CORS route must parse");
+        let cors = config.routes[0].cors.as_ref().expect("cors stanza present");
+        assert_eq!(cors.allow_methods, ["GET", "HEAD", "OPTIONS"]);
+        assert_eq!(cors.max_age_secs, 86_400);
+    }
+
+    #[test]
+    fn adversarial_cors_origin_list_rejected() {
+        // A comma list would be a reflection surface in
+        // disguise; the origin is one literal value only.
+        let text = MINIMAL.replace(
+            "upstreams: [{address: \"127.0.0.1:9000\"}]",
+            "upstreams: [{address: \"127.0.0.1:9000\"}]\n    cors: {allow_origin: \"https://a.test, https://b.test\"}",
+        );
+        let errors = Config::parse(&text).expect_err("origin list must fail");
+        assert!(errors.iter().any(|e| e.code == "route.cors_origin_invalid"));
+    }
+
+    #[test]
+    fn adversarial_cors_max_age_bounded() {
+        let text = MINIMAL.replace(
+            "upstreams: [{address: \"127.0.0.1:9000\"}]",
+            "upstreams: [{address: \"127.0.0.1:9000\"}]\n    cors: {allow_origin: \"*\", max_age_secs: 86401}",
+        );
+        let errors = Config::parse(&text).expect_err("over-cap max-age must fail");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.code == "route.cors_max_age_too_large")
+        );
+    }
+
+    #[test]
+    fn adversarial_cors_method_shape_rejected() {
+        let text = MINIMAL.replace(
+            "upstreams: [{address: \"127.0.0.1:9000\"}]",
+            "upstreams: [{address: \"127.0.0.1:9000\"}]\n    cors: {allow_origin: \"*\", allow_methods: [\"get\"]}",
+        );
+        let errors = Config::parse(&text).expect_err("lowercase method must fail");
+        assert!(errors.iter().any(|e| e.code == "route.cors_method_invalid"));
     }
 }

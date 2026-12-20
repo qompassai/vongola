@@ -34,7 +34,7 @@ use pingora::http::ResponseHeader;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 
-use crate::config::{Config, Route};
+use crate::config::{Config, CorsConfig, Route};
 use crate::state::State;
 use crate::static_site::StaticCache;
 use crate::upstream::{RouteRuntime, select_upstream};
@@ -189,6 +189,38 @@ impl ProxyHttp for VongolaProxy {
             return Ok(true);
         };
         ctx.route_name = route.display_name();
+
+        // CORS preflight, terminated at the gateway on routes
+        // declaring a policy. A preflight is an OPTIONS carrying
+        // both Origin and Access-Control-Request-Method. One
+        // naming a method the policy does not grant is not
+        // answered here: it falls through to the upstream
+        // exactly as on a route without a policy, so an
+        // ungranted method (a POST toward an upload endpoint,
+        // say) gains nothing from the policy's existence.
+        if let Some(cors) = &route.cors
+            && method == "OPTIONS"
+            && headers_snapshot.contains_key("origin")
+            && let Some(requested) = headers_snapshot
+                .get("access-control-request-method")
+                .and_then(|v| v.to_str().ok())
+            && let Some(preflight) = cors_preflight_headers(cors, requested)
+        {
+            ctx.status = 204;
+            let mut header = ResponseHeader::build(204, Some(preflight.len() + 2))?;
+            for (name, value) in &preflight {
+                header.insert_header(name.clone(), value.clone())?;
+            }
+            header.insert_header("X-Request-Id", ctx.request_id.clone())?;
+            header.insert_header("Content-Length", 0)?;
+            session
+                .write_response_header(Box::new(header), false)
+                .await?;
+            session
+                .write_response_body(Some(Bytes::new()), true)
+                .await?;
+            return Ok(true);
+        }
 
         // A2A agent card on this host.
         if path == crate::a2a::AGENT_CARD_PATH && (route.a2a_enabled || config.a2a.enabled) {
@@ -467,7 +499,7 @@ impl ProxyHttp for VongolaProxy {
 
     async fn response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
@@ -484,9 +516,27 @@ impl ProxyHttp for VongolaProxy {
             .routes
             .iter()
             .find(|r| r.display_name() == ctx.route_name)
-            && route.security_headers
         {
-            insert_security_headers(upstream_response, route.content_security_policy.as_deref())?;
+            if route.security_headers {
+                insert_security_headers(
+                    upstream_response,
+                    route.content_security_policy.as_deref(),
+                )?;
+            }
+            if let Some(cors) = &route.cors {
+                let req = session.req_header();
+                // A preflight the gateway did not terminate
+                // (its method is ungranted) must not gain a
+                // grant on the way back out.
+                let ungranted_preflight = req.method.as_str() == "OPTIONS"
+                    && req.headers.contains_key("access-control-request-method");
+                apply_cors_response_headers(
+                    upstream_response,
+                    cors,
+                    req.method.as_str(),
+                    ungranted_preflight,
+                )?;
+            }
         }
         Ok(())
     }
@@ -557,6 +607,67 @@ fn insert_security_headers(
     )?;
     header.insert_header("X-Content-Type-Options", "nosniff")?;
     header.insert_header("X-Frame-Options", "DENY")?;
+    Ok(())
+}
+
+/// Headers for a gateway-terminated CORS preflight (the
+/// response half lives in apply_cors_response_headers). None
+/// when the requested method is outside the policy's grants —
+/// the caller then lets the request fall through unanswered by
+/// the gateway. No Access-Control-Allow-Credentials is ever
+/// part of the set: the schema has no credentials knob, which
+/// is what makes the wildcard origin safe (see CorsConfig).
+fn cors_preflight_headers(
+    cors: &CorsConfig,
+    requested_method: &str,
+) -> Option<Vec<(String, String)>> {
+    if !cors.allow_methods.iter().any(|m| m == requested_method) {
+        return None;
+    }
+    Some(vec![
+        (
+            "Access-Control-Allow-Origin".to_string(),
+            cors.allow_origin.clone(),
+        ),
+        (
+            "Access-Control-Allow-Methods".to_string(),
+            cors.allow_methods.join(", "),
+        ),
+        (
+            "Access-Control-Max-Age".to_string(),
+            cors.max_age_secs.to_string(),
+        ),
+        (
+            "Vary".to_string(),
+            "Origin, Access-Control-Request-Method".to_string(),
+        ),
+    ])
+}
+
+/// CORS response headers for a route declaring a policy.
+/// Access-Control-Allow-Origin rides only on responses to
+/// granted methods — a response to any other method (a CLI
+/// POST upload, say) is left untouched, matching the preflight
+/// grants exactly. It is also withheld from the response to an
+/// ungranted preflight: OPTIONS is itself a granted method,
+/// but a preflight the gateway let fall through must not come
+/// back wearing a grant. Cross-Origin-Resource-Policy is
+/// scoped to the route: insert_security_headers pins it to
+/// same-origin, which would independently block the
+/// cross-origin reads the policy exists to allow, so on a
+/// policy route it is replaced with cross-origin. Insert
+/// replaces, so an upstream's own values never survive next
+/// to ours.
+fn apply_cors_response_headers(
+    header: &mut ResponseHeader,
+    cors: &CorsConfig,
+    method: &str,
+    ungranted_preflight: bool,
+) -> Result<()> {
+    if !ungranted_preflight && cors.allow_methods.iter().any(|m| m == method) {
+        header.insert_header("Access-Control-Allow-Origin", cors.allow_origin.clone())?;
+    }
+    header.insert_header("Cross-Origin-Resource-Policy", "cross-origin")?;
     Ok(())
 }
 
@@ -843,5 +954,119 @@ mod tests {
             Some("max-age=31536000; includeSubDomains")
         );
         assert!(header.headers.get("server").is_none());
+    }
+
+    fn keys_cors() -> CorsConfig {
+        CorsConfig {
+            allow_methods: vec!["GET".to_string(), "HEAD".to_string(), "OPTIONS".to_string()],
+            allow_origin: "*".to_string(),
+            max_age_secs: 86_400,
+        }
+    }
+
+    #[test]
+    fn validation_cors_preflight_grants_listed_method() {
+        let headers =
+            cors_preflight_headers(&keys_cors(), "GET").expect("GET is granted by the keys policy");
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(
+            get("Access-Control-Allow-Methods"),
+            Some("GET, HEAD, OPTIONS")
+        );
+        assert_eq!(get("Access-Control-Max-Age"), Some("86400"));
+        // The fence that makes the wildcard safe: no credentials
+        // header exists in the set, ever.
+        assert!(get("Access-Control-Allow-Credentials").is_none());
+    }
+
+    #[test]
+    fn adversarial_cors_preflight_refuses_unlisted_method() {
+        // A preflight for POST (the VKS upload shape) is not
+        // granted: the gateway does not answer it.
+        assert!(cors_preflight_headers(&keys_cors(), "POST").is_none());
+        assert!(cors_preflight_headers(&keys_cors(), "PUT").is_none());
+        assert!(cors_preflight_headers(&keys_cors(), "DELETE").is_none());
+    }
+
+    #[test]
+    fn validation_cors_response_headers_on_granted_method() {
+        let mut header = ResponseHeader::build(200, Some(10)).unwrap();
+        insert_security_headers(&mut header, None).unwrap();
+        apply_cors_response_headers(&mut header, &keys_cors(), "GET", false).unwrap();
+        let get = |name: &str| {
+            header
+                .headers
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(get("access-control-allow-origin").as_deref(), Some("*"));
+        // Route-scoped: the security set's same-origin value is
+        // replaced, exactly once.
+        assert_eq!(
+            get("cross-origin-resource-policy").as_deref(),
+            Some("cross-origin")
+        );
+        assert_eq!(
+            header
+                .headers
+                .get_all("cross-origin-resource-policy")
+                .iter()
+                .count(),
+            1
+        );
+        assert!(
+            header
+                .headers
+                .get("access-control-allow-credentials")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn adversarial_cors_response_headers_withhold_origin_on_ungranted_preflight() {
+        // OPTIONS is a granted method, but this response answers
+        // a preflight whose requested method (POST) was not
+        // granted and which the gateway let fall through: it
+        // must not come back wearing Access-Control-Allow-
+        // Origin, or the fall-through would read as a grant.
+        let mut header = ResponseHeader::build(200, Some(10)).unwrap();
+        insert_security_headers(&mut header, None).unwrap();
+        apply_cors_response_headers(&mut header, &keys_cors(), "OPTIONS", true).unwrap();
+        assert!(header.headers.get("access-control-allow-origin").is_none());
+        // A plain (non-preflight) OPTIONS response is a granted
+        // method's response and does carry the origin.
+        let mut header = ResponseHeader::build(200, Some(10)).unwrap();
+        apply_cors_response_headers(&mut header, &keys_cors(), "OPTIONS", false).unwrap();
+        assert_eq!(
+            header
+                .headers
+                .get("access-control-allow-origin")
+                .map(|v| v.to_str().unwrap()),
+            Some("*")
+        );
+    }
+
+    #[test]
+    fn adversarial_cors_response_headers_withhold_origin_on_ungranted_method() {
+        let mut header = ResponseHeader::build(200, Some(10)).unwrap();
+        insert_security_headers(&mut header, None).unwrap();
+        apply_cors_response_headers(&mut header, &keys_cors(), "POST", false).unwrap();
+        // No grant on the response either: a cross-origin POST
+        // response stays unreadable to browsers.
+        assert!(header.headers.get("access-control-allow-origin").is_none());
+        // CORP scoping is route-level, not method-level.
+        assert_eq!(
+            header
+                .headers
+                .get("cross-origin-resource-policy")
+                .map(|v| v.to_str().unwrap()),
+            Some("cross-origin")
+        );
     }
 }
