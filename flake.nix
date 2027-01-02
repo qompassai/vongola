@@ -272,11 +272,11 @@ features = "all"
         {
           default = pkgs.mkShell {
             packages = [
-              toolchain
               bacon-ls
               baconWrapped
               pkgs.crates-lsp
               rustAnalyzerWrapped
+              toolchain
               pkgs.cargo-audit
               pkgs.clang
               pkgs.mdbook
